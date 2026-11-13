@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply the wizard's provision.json
+
+[Path]
+PathExists=/run/ark/provision.json
+Unit=ark-apply.service
+
+[Install]
+WantedBy=multi-user.target

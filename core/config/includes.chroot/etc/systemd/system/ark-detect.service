@@ -1,12 +1,13 @@
 [Unit]
-Description=ARK hardware detection
+Description=ARK hardware detection and node naming
 After=local-fs.target systemd-udev-settle.service
 Wants=systemd-udev-settle.service
-Before=ark-wizard.service
+Before=ark-data-mount.service ark-wizard.service avahi-daemon.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/usr/local/lib/ark/ark-hostname
 ExecStart=/usr/local/lib/ark/ark-detect
 
 [Install]

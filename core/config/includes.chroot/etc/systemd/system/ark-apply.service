@@ -1,0 +1,7 @@
+[Unit]
+Description=ARK apply provisioning (data volume, network, k3s)
+After=ark-data-mount.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ark-apply

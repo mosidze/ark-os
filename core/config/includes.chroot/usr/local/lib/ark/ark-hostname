@@ -1,0 +1,9 @@
+#!/bin/sh
+# Give each node a unique name before avahi announces it: ark-<first 6 of machine-id>.
+set -e
+case "$(hostname)" in
+    debian|localhost|"")
+        id="$(cut -c1-6 /etc/machine-id)"
+        hostnamectl set-hostname "ark-${id}" 2>/dev/null || hostname "ark-${id}"
+        ;;
+esac

@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""ark-data: node data volume (Btrfs, optionally LUKS2) mounted at /var/lib/ark.
+
+    ark-data mount                         find ARK-DATA (or fall back to ARK-CFG) and mount it
+    ark-data init DEVICE [--encrypt] --yes DESTRUCTIVE: partition, (encrypt), format DEVICE
+    ark-data status
+
+Passphrase for LUKS comes from /run/ark/data.pass (tmpfs, written by the wizard);
+if absent, systemd-ask-password prompts on the console.
+"""
+import argparse
+import json
+import pathlib
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/ark")
+import ark_common as C  # noqa: E402
+
+MAPPER = "ark-data"
+MOUNT_OPTS = "compress=zstd:3,noatime"
+BOOT_LABELS = ("ARK-ESP", "ARK-SYS-A", "ARK-SYS-B")
+
+
+def blkid_label(label):
+    out = C.sh(["blkid", "-L", label], check=False, capture=True)
+    return out.strip() or None
+
+
+def blkid_type(dev):
+    return C.sh(["blkid", "-s", "TYPE", "-o", "value", dev], check=False, capture=True).strip()
+
+
+def passphrase(prompt_retry=False):
+    if C.PASSFILE.exists():
+        return C.PASSFILE.read_text().rstrip("\n")
+    out = C.sh(
+        ["systemd-ask-password", "--timeout=0", "Passphrase for ARK data volume:"],
+        check=False, capture=True,
+    )
+    return out.rstrip("\n")
+
+
+def luks_open(dev):
+    if pathlib.Path(f"/dev/mapper/{MAPPER}").exists():
+        return f"/dev/mapper/{MAPPER}"
+    for attempt in range(3):
+        pw = passphrase()
+        res = C.sh(
+            ["cryptsetup", "open", "--type", "luks2", "--key-file=-", dev, MAPPER],
+            check=False, input_text=pw,
+        )
+        if res.returncode == 0:
+            return f"/dev/mapper/{MAPPER}"
+        C.log(f"wrong passphrase or open failed (attempt {attempt + 1}/3)")
+        if C.PASSFILE.exists():  # a wrong preset passphrase will not get better
+            break
+        time.sleep(1)
+    return None
+
+
+def mount_volume(dev, fstype):
+    C.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    opts = MOUNT_OPTS if fstype == "btrfs" else "noatime"
+    C.sh(["mount", "-t", fstype, "-o", opts, dev, str(C.STATE_DIR)])
+
+
+def cmd_mount(_args):
+    if C.is_mountpoint(C.STATE_DIR):
+        C.log(f"{C.STATE_DIR} already mounted")
+        return 0
+    dev = blkid_label("ARK-DATA")
+    source = "ARK-DATA"
+    if not dev:
+        dev, source = blkid_label("ARK-CFG"), "ARK-CFG (fallback on the boot media)"
+    if not dev:
+        C.log("no ARK-DATA or ARK-CFG found: state stays in RAM and is lost on reboot")
+        C.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        return 0
+    if blkid_type(dev) == "crypto_LUKS":
+        dev = luks_open(dev)
+        if not dev:
+            C.log("could not unlock the data volume")
+            return 1
+    mount_volume(dev, blkid_type(dev) or "auto")
+    C.log(f"mounted {source} ({dev}) at {C.STATE_DIR}")
+    return 0
+
+
+def lsblk_tree():
+    out = C.sh(["lsblk", "-J", "-o", "NAME,PATH,TYPE,LABEL,MOUNTPOINTS"], capture=True)
+    return json.loads(out)["blockdevices"]
+
+
+def walk(dev):
+    yield dev
+    for child in dev.get("children") or []:
+        yield from walk(child)
+
+
+def check_target(device):
+    for top in lsblk_tree():
+        if top["path"] != device:
+            continue
+        if top["type"] != "disk":
+            raise SystemExit(f"{device} is not a whole disk")
+        for node in walk(top):
+            if node.get("label") in BOOT_LABELS or (node.get("label") or "").startswith("ARK-SYS"):
+                raise SystemExit(f"refusing: {device} holds ARK boot media ({node['label']})")
+            if any(node.get("mountpoints") or []):
+                raise SystemExit(f"refusing: {node['path']} is mounted")
+        return top
+    raise SystemExit(f"{device}: no such disk")
+
+
+def first_partition(device):
+    for top in lsblk_tree():
+        if top["path"] == device:
+            for child in top.get("children") or []:
+                if child["type"] == "part":
+                    return child["path"]
+    raise SystemExit(f"no partition found on {device}")
+
+
+def cmd_init(args):
+    if not args.yes:
+        raise SystemExit("init erases the disk; pass --yes")
+    check_target(args.device)
+    pw = None
+    if args.encrypt:
+        if not C.PASSFILE.exists():
+            raise SystemExit(f"--encrypt needs the passphrase in {C.PASSFILE}")
+        pw = C.PASSFILE.read_text().rstrip("\n")
+        if len(pw) < 8:
+            raise SystemExit("passphrase must be at least 8 characters")
+    C.log(f"formatting {args.device} (encrypt={args.encrypt})")
+    C.sh(["wipefs", "-a", args.device])
+    C.sh(["sgdisk", "--zap-all", args.device])
+    C.sh(["sgdisk", "-n", "1:0:0", "-t", "1:8300", "-c", "1:ARK-DATA", args.device])
+    C.sh(["partprobe", args.device], check=False)
+    C.sh(["udevadm", "settle"], check=False)
+    part = first_partition(args.device)
+    target = part
+    if args.encrypt:
+        C.sh(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode",
+              "--label", "ARK-DATA", "--key-file=-", part], input_text=pw)
+        opened = luks_open(part)
+        if not opened:
+            raise SystemExit("could not open the new LUKS volume")
+        target = opened
+        C.sh(["mkfs.btrfs", "-f", "-L", "ARK-DATA-FS", target])
+    else:
+        C.sh(["mkfs.btrfs", "-f", "-L", "ARK-DATA", target])
+    C.log("done")
+    return 0
+
+
+def cmd_status(_args):
+    print(json.dumps({
+        "mounted": C.is_mountpoint(C.STATE_DIR),
+        "data_device": blkid_label("ARK-DATA"),
+        "cfg_device": blkid_label("ARK-CFG"),
+    }, indent=2))
+    return 0
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="ark-data")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("mount").set_defaults(fn=cmd_mount)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    init = sub.add_parser("init")
+    init.add_argument("device")
+    init.add_argument("--encrypt", action="store_true")
+    init.add_argument("--yes", action="store_true")
+    init.set_defaults(fn=cmd_init)
+    args = p.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

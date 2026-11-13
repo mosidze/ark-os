@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""ark-net: make the node reachable without ever disturbing a foreign network.
+
+systemd-networkd already tries DHCP on every Ethernet link (see
+10-ark-ethernet.network). ark-net waits for that to finish:
+
+  * a link got a global IPv4 address  -> a DHCP server exists, we are a client, do nothing;
+  * nothing after the wait            -> isolated segment: take 192.168.10.1/24 on the first
+                                         link with carrier and serve DHCP + DNS (.lan) there.
+
+We never serve DHCP on a link where a lease was obtained. Limit: a foreign DHCP server that
+answers later than the wait window is not detected (documented in OPEN-QUESTIONS).
+
+provision.json -> "net": {"mode": "auto"|"client"|"server", "interface": "<name>"}
+"""
+import json
+import os
+import pathlib
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/ark")
+import ark_common as C  # noqa: E402
+
+WAIT_SECONDS = int(os.environ.get("ARK_NET_WAIT", "25"))
+SUBNET = "192.168.10"
+ADDR = f"{SUBNET}.1/24"
+DOMAIN = "lan"
+CONF = C.RUN_DIR / "dnsmasq.conf"
+
+
+def ip_json(*args):
+    out = C.sh(["ip", "-j", *args], check=False, capture=True)
+    try:
+        return json.loads(out) if out.strip() else []
+    except json.JSONDecodeError:
+        return []
+
+
+def global_v4_links():
+    links = set()
+    for entry in ip_json("-4", "addr", "show", "scope", "global"):
+        if any(a.get("scope") == "global" for a in entry.get("addr_info", [])):
+            links.add(entry["ifname"])
+    return links
+
+
+def ethernet_links_with_carrier():
+    result = []
+    for entry in ip_json("link", "show"):
+        name = entry["ifname"]
+        if entry.get("link_type") != "ether" or not name.startswith(("en", "eth")):
+            continue
+        if "LOWER_UP" in entry.get("flags", []):
+            result.append(name)
+    return sorted(result)
+
+
+def wait_for_lease():
+    deadline = time.time() + WAIT_SECONDS
+    while time.time() < deadline:
+        links = global_v4_links()
+        if links:
+            return links
+        time.sleep(1)
+    return global_v4_links()
+
+
+def write_dnsmasq(iface):
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    CONF.write_text(
+        "\n".join([
+            f"interface={iface}",
+            "bind-interfaces",
+            "except-interface=lo",
+            f"dhcp-range={SUBNET}.100,{SUBNET}.250,12h",
+            f"domain={DOMAIN}",
+            f"local=/{DOMAIN}/",
+            "expand-hosts",
+            "no-resolv",
+            "no-hosts",
+            f"address=/ark.{DOMAIN}/{SUBNET}.1",
+            f"address=/setup.{DOMAIN}/{SUBNET}.1",
+            "dhcp-authoritative",
+            "",
+        ])
+    )
+
+
+def serve(iface):
+    C.log(f"isolated segment on {iface}: serving DHCP+DNS as {ADDR}")
+    C.sh(["ip", "addr", "replace", ADDR, "dev", iface])
+    write_dnsmasq(iface)
+    os.execvp("dnsmasq", ["dnsmasq", f"--conf-file={CONF}", "--keep-in-foreground"])
+
+
+def main():
+    prov = C.load_provision() or {}
+    net = prov.get("net") or {}
+    mode = net.get("mode", "auto")
+    wanted = net.get("interface")
+
+    if mode == "client":
+        C.log("mode=client: leaving networkd in charge")
+        return 0
+
+    if mode == "auto":
+        links = wait_for_lease()
+        if links:
+            C.log(f"DHCP lease on {', '.join(sorted(links))}: client mode, nothing to serve")
+            return 0
+
+    candidates = [wanted] if wanted else ethernet_links_with_carrier()
+    candidates = [c for c in candidates if c]
+    if not candidates:
+        C.log("no Ethernet link with carrier: link-local + mDNS only")
+        return 0
+    serve(candidates[0])  # does not return on success
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

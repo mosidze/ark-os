@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""ark-apply: turn the wizard's staging provision.json into a running node.
+
+Triggered by ark-apply.path when /run/ark/provision.json appears.
+
+  1. data volume: format (if requested) and mount at /var/lib/ark
+  2. persist provision.json onto that volume, so later boots skip the wizard
+  3. start ark-net and ark-k3s (they also start by themselves on later boots)
+"""
+import sys
+
+sys.path.insert(0, "/usr/local/lib/ark")
+import ark_common as C  # noqa: E402
+
+
+def main():
+    prov = C.load_json(C.STAGING)
+    if not prov:
+        C.log("no staging provision.json, nothing to do")
+        return 0
+    data = prov.get("data") or {}
+    try:
+        if data.get("mode") == "format":
+            args = ["ark-data", "init", data["device"], "--yes"]
+            if data.get("encrypt"):
+                args.append("--encrypt")
+            C.sh(args)
+        C.sh(["ark-data", "mount"])
+    finally:
+        # the passphrase must not outlive this step, even if it failed
+        C.PASSFILE.unlink(missing_ok=True)
+
+    prov.pop("passphrase", None)
+    C.write_json_atomic(C.PERSISTENT, prov)
+    if C.is_mountpoint(C.STATE_DIR):
+        C.log(f"provision saved on the data volume ({C.PERSISTENT})")
+    else:
+        C.log("WARNING: no persistent volume; provision is kept in RAM only")
+
+    C.sh(["systemctl", "start", "--no-block", "ark-net.service", "ark-k3s.service"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

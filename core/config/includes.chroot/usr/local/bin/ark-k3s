@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""ark-k3s: create or join the k3s cluster from provision.json.
+
+    ark-k3s run         exec k3s server/agent (used by ark-k3s.service)
+    ark-k3s join-code   print a code other nodes can use to join this cluster
+
+Join code = ARK1.<base64url{"servers":[...],"token":"..."}>. The cluster token is generated
+once on the first node and stored in <state>/k3s-cluster-token (0600). A node joins as an
+agent by default; provision.json "join_as": "server" makes it a control-plane member
+(embedded etcd, wants 3 servers for HA).
+"""
+import json
+import os
+import pathlib
+import secrets
+import shutil
+import socket
+import sys
+
+sys.path.insert(0, "/usr/local/lib/ark")
+import ark_common as C  # noqa: E402
+
+DATA_DIR = C.STATE_DIR / "k3s"
+TOKEN_FILE = C.STATE_DIR / "k3s-cluster-token"
+AIRGAP_DIR = pathlib.Path("/usr/lib/ark/airgap")
+
+
+def cluster_token():
+    if TOKEN_FILE.exists():
+        return TOKEN_FILE.read_text().strip()
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(24)
+    TOKEN_FILE.write_text(token + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    return token
+
+
+def global_ipv4():
+    out = C.sh(["ip", "-j", "-4", "addr", "show", "scope", "global"], check=False, capture=True)
+    try:
+        entries = json.loads(out) if out.strip() else []
+    except json.JSONDecodeError:
+        entries = []
+    return [a["local"] for e in entries for a in e.get("addr_info", []) if a.get("scope") == "global"]
+
+
+def local_servers():
+    host = socket.gethostname()
+    names = [f"{host}.local"] + global_ipv4()
+    return [f"https://{n}:{C.K3S_PORT}" for n in names]
+
+
+def reachable(url, timeout=3.0):
+    host = url.split("//", 1)[1].rsplit(":", 1)[0]
+    try:
+        with socket.create_connection((host, C.K3S_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def stage_airgap_images():
+    target = DATA_DIR / "agent" / "images"
+    target.mkdir(parents=True, exist_ok=True)
+    if AIRGAP_DIR.is_dir():
+        for f in AIRGAP_DIR.iterdir():
+            dest = target / f.name
+            if not dest.exists():
+                shutil.copy2(f, dest)
+
+
+def node_labels(prov):
+    labels = dict(prov.get("labels") or {})
+    for role in prov.get("roles") or []:
+        labels[f"ark.io/role-{role}"] = "true"
+    return labels
+
+
+def build_command(prov):
+    host = socket.gethostname()
+    common = ["--data-dir", str(DATA_DIR), "--node-name", host]
+    for k, v in sorted(node_labels(prov).items()):
+        common += ["--node-label", f"{k}={v}"]
+
+    if prov.get("cluster") == "new":
+        return ["k3s", "server", "--cluster-init", "--token", cluster_token(),
+                "--write-kubeconfig-mode", "0600", "--secrets-encryption",
+                "--tls-san", f"{host}.local", "--tls-san", "ark.lan", *common]
+
+    servers, token = C.decode_join_code(prov.get("join_code") or "")
+    alive = [s for s in servers if reachable(s)]
+    if not alive:
+        raise SystemExit("none of the servers in the join code is reachable: " + ", ".join(servers))
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(token + "\n")
+    os.chmod(TOKEN_FILE, 0o600)
+    role = "server" if prov.get("join_as") == "server" else "agent"
+    return ["k3s", role, "--server", alive[0], "--token", token, *common]
+
+
+def cmd_run():
+    prov = C.load_provision()
+    if not prov:
+        raise SystemExit("no provision.json: node is not configured")
+    stage_airgap_images()
+    cmd = build_command(prov)
+    shown = ["<token>" if i and cmd[i - 1] == "--token" else a for i, a in enumerate(cmd)]
+    C.log("exec " + " ".join(shown))
+    os.execvp(cmd[0], cmd)
+
+
+def cmd_join_code():
+    if not TOKEN_FILE.exists():
+        raise SystemExit("this node has no cluster token yet (cluster not created)")
+    print(C.encode_join_code(local_servers(), cluster_token()))
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["run"]:
+        return cmd_run()
+    if argv[:1] == ["join-code"]:
+        return cmd_join_code()
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

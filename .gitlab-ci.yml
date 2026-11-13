@@ -7,8 +7,9 @@ lint:
   stage: lint
   script:
     - apt-get update -qq && apt-get install -y -qq shellcheck python3
-    - shellcheck tools/*.sh core/build.sh tests/*.sh
-    - python3 -m py_compile core/config/includes.chroot/usr/local/lib/ark/ark-detect core/config/includes.chroot/usr/local/lib/ark/ark_roles.py core/config/includes.chroot/usr/local/bin/ark-wizard
+    - shellcheck tools/*.sh core/build.sh tests/*.sh core/config/hooks/normal/*.chroot core/config/includes.chroot/usr/local/lib/ark/ark-hostname core/auto/*
+    - for f in core/config/includes.chroot/usr/local/bin/* core/config/includes.chroot/usr/local/lib/ark/*.py core/config/includes.chroot/usr/local/lib/ark/ark-detect; do python3 -I -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')" "$f"; done
+    - sh -n core/config/includes.chroot/usr/local/lib/ark/ark-hostname
     - python3 -m unittest discover -s tests -v
 
 build-core:

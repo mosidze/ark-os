@@ -8,17 +8,21 @@ if [ ! -x /opt/ark-vendor/k3s ]; then
     exit 1
 fi
 install -m 0755 /opt/ark-vendor/k3s /usr/local/bin/k3s
-mkdir -p /var/lib/rancher/k3s/agent/images
+# Airgap images live in the read-only image; ark-k3s copies them into the node's data dir.
+mkdir -p /usr/lib/ark/airgap
 for f in /opt/ark-vendor/k3s-airgap-images-amd64.tar.*; do
-    [ -e "$f" ] && cp "$f" /var/lib/rancher/k3s/agent/images/
+    [ -e "$f" ] && cp "$f" /usr/lib/ark/airgap/
 done
 rm -rf /opt/ark-vendor
 
 # 2. Helper scripts executable
-chmod 0755 /usr/local/lib/ark/ark-detect /usr/local/bin/ark-wizard
+chmod 0755 /usr/local/lib/ark/ark-detect /usr/local/lib/ark/ark-hostname \
+    /usr/local/bin/ark-wizard /usr/local/bin/ark-net /usr/local/bin/ark-k3s \
+    /usr/local/bin/ark-data /usr/local/bin/ark-apply
 
 # 3. Services: our units on, defaults that conflict or phone home off
-systemctl enable ark-detect.service ark-wizard.service
+systemctl enable ark-detect.service ark-data-mount.service ark-wizard.service \
+    ark-apply.path ark-net.service ark-k3s.service
 systemctl enable systemd-networkd.service systemd-resolved.service avahi-daemon.service ssh.service
 systemctl disable dnsmasq.service chrony.service gpsd.service 2>/dev/null || true
 systemctl mask getty@tty1.service

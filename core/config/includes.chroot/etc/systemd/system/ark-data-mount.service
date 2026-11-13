@@ -1,0 +1,13 @@
+[Unit]
+Description=ARK data volume (mount if present)
+After=ark-detect.service
+Before=ark-wizard.service ark-net.service ark-k3s.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Failure (e.g. wrong LUKS passphrase) must not block the wizard: the operator can retry there.
+ExecStart=-/usr/local/bin/ark-data mount
+
+[Install]
+WantedBy=multi-user.target

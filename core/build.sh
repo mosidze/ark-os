@@ -21,9 +21,10 @@ lb config
 lb build
 
 mkdir -p "$OUT"
-ISO="$(ls -1 "$WORK"/*.iso 2>/dev/null | head -n1 || true)"
-[ -n "$ISO" ] || { echo "live-build produced no ISO" >&2; exit 1; }
-cp "$ISO" "$OUT/ark-core.iso"
+shopt -s nullglob
+isos=("$WORK"/*.iso)
+[ "${#isos[@]}" -gt 0 ] || { echo "live-build produced no ISO" >&2; exit 1; }
+cp "${isos[0]}" "$OUT/ark-core.iso"
 
 if [ -z "${SKIP_DISK:-}" ]; then
     "$ROOT/tools/mkdisk.sh" "$WORK/binary/live" "$OUT/ark-core.img" "$DISK_GB"

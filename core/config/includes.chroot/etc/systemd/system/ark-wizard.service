@@ -1,6 +1,6 @@
 [Unit]
 Description=ARK first-boot wizard
-After=ark-detect.service network-online.target avahi-daemon.service
+After=ark-detect.service ark-data-mount.service network-online.target avahi-daemon.service
 Wants=ark-detect.service
 Conflicts=getty@tty1.service
 After=getty@tty1.service

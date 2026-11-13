@@ -21,9 +21,10 @@ fi
 
 FW=()
 if [ "$MODE" = "uefi" ]; then
-    OVMF="$(ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/ovmf/OVMF.fd 2>/dev/null | head -n1 || true)"
-    [ -n "$OVMF" ] || { echo "OVMF not found" >&2; exit 1; }
-    FW=(-bios "$OVMF")
+    shopt -s nullglob
+    ovmf=(/usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/OVMF/OVMF_CODE*.fd)
+    [ "${#ovmf[@]}" -gt 0 ] || { echo "OVMF not found (apt install ovmf)" >&2; exit 1; }
+    FW=(-bios "${ovmf[0]}")
 fi
 
 LOG="$(mktemp)"

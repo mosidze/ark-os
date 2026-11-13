@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
-"""ark-wizard: first-boot role selection (web + tty1 banner).
+"""ark-wizard: first-boot role selection and, afterwards, a small node status page.
 
-Protected by a one-time token shown on tty1. The result is written to
-<state_dir>/provision.json; later stages (ark-net, ark-k3s) consume it.
-Standard library only.
+Protected by a one-time token shown on tty1. The wizard only writes the staging file
+/run/ark/provision.json (and the disk passphrase to /run/ark/data.pass, tmpfs);
+ark-apply.path picks it up and does the real work. Standard library only.
 """
 import html
 import hmac
 import http.cookies
-import json
 import os
 import pathlib
 import secrets
 import socket
+import subprocess
 import sys
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-sys.path.insert(0, "/usr/local/lib/ark")
+sys.path.insert(0, os.environ.get("ARK_LIB_DIR", "/usr/local/lib/ark"))
+import ark_common as C  # noqa: E402
 import ark_roles  # noqa: E402
 
-RUN_DIR = pathlib.Path(os.environ.get("ARK_RUN_DIR", "/run/ark"))
-STATE_DIR = pathlib.Path(os.environ.get("ARK_STATE_DIR", "/run/ark"))
+RUN_DIR = C.RUN_DIR
 PORT = int(os.environ.get("ARK_WIZARD_PORT", "80"))
 PACKS_DIR = pathlib.Path(os.environ.get("ARK_PACKS_DIR", "/run/ark/packs"))
 
@@ -30,19 +30,17 @@ TOKEN = secrets.token_hex(4).upper()  # 8 hex chars
 SESSIONS = set()
 FAILS = {}  # ip -> (count, window_start)
 MAX_FAILS, WINDOW = 5, 300
-
-
-def load_json(path, default):
-    try:
-        return json.loads(pathlib.Path(path).read_text())
-    except (OSError, json.JSONDecodeError):
-        return default
+MIN_PASSPHRASE = 8
 
 
 def available_packs():
     if not PACKS_DIR.is_dir():
         return set()
     return {p.name for p in PACKS_DIR.iterdir() if p.is_dir()}
+
+
+def is_provisioned():
+    return C.PERSISTENT.exists() or C.STAGING.exists()
 
 
 def page(body, title="ARK"):
@@ -53,9 +51,18 @@ def page(body, title="ARK"):
         "<style>body{font:16px system-ui;max-width:860px;margin:2rem auto;padding:0 1rem}"
         "td,th{padding:.3rem .6rem;text-align:left;vertical-align:top}"
         ".ok{color:#1a7f37}.warn{color:#9a6700}.blocked{color:#cf222e}"
-        "code,pre{background:#f3f3f3;padding:.1rem .3rem}</style>"
+        "code,pre{background:#f3f3f3;padding:.1rem .3rem;overflow-x:auto;white-space:pre-wrap;word-break:break-all}"
+        "fieldset{margin:1rem 0}</style>"
         f"<body>{body}</body></html>"
     )
+
+
+def run_text(cmd, timeout=8):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return (res.stdout or res.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"({exc})"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -93,6 +100,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True)
 
+    # ---------------------------------------------------------------- GET
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
@@ -103,10 +111,12 @@ class Handler(BaseHTTPRequestHandler):
                 "<form method='post' action='/login'>"
                 "<input name='token' autofocus autocomplete='off' maxlength='16'> "
                 "<button>Войти</button></form>"))
+        if is_provisioned():
+            return self.render_status()
         return self.render_wizard()
 
     def render_wizard(self):
-        hw = load_json(RUN_DIR / "hw.json", {})
+        hw = C.load_json(RUN_DIR / "hw.json", {})
         if not hw:
             return self.send(503, page("<p>Детект железа ещё не завершён, обнови страницу.</p>"))
         catalog = ark_roles.load_catalog()
@@ -122,23 +132,71 @@ class Handler(BaseHTTPRequestHandler):
                 f"<td><b>{html.escape(r['name'])}</b><br><small>{html.escape(r['stack'])}</small></td>"
                 f"<td class='{v['status']}'>{v['status']}<br><small>{why}</small></td></tr>"
             )
+        data_disks = [d for d in hw["disks"] if not d["boot_media"]]
+        existing = [d for d in data_disks if d["has_ark_data"]]
+        disk_opts = "".join(
+            f"<option value='{html.escape(d['name'])}'>{html.escape(d['name'])}: "
+            f"{d['size_gb']} ГБ {html.escape(d['model'])}</option>" for d in data_disks
+        )
         summary = (
             f"RAM {hw['ram_gb']} ГБ, CPU {hw['cpu']['threads']} потоков, GPU {hw['gpu']}, "
             f"диск данных до {hw['max_data_disk_gb']} ГБ, SDR {len(hw['usb']['sdr'])}"
+        )
+        data_html = (
+            "<fieldset><legend>Диск данных</legend>"
+            f"<label><input type='radio' name='data_mode' value='none' {'checked' if not existing else ''}> "
+            "Не использовать (состояние на флешке ARK-CFG или только в RAM)</label><br>"
+            + (
+                "<label><input type='radio' name='data_mode' value='existing' checked> "
+                "Использовать найденный том ARK-DATA</label><br>" if existing else ""
+            )
+            + (
+                "<label><input type='radio' name='data_mode' value='format'> "
+                "<b>Отформатировать диск</b> (все данные на нём будут стёрты): "
+                f"<select name='data_device'>{disk_opts}</select></label><br>"
+                "&nbsp;&nbsp;Для подтверждения введи имя диска: <input name='format_confirm' size='10' autocomplete='off'><br>"
+                "&nbsp;&nbsp;<label><input type='checkbox' name='encrypt' value='1'> Шифровать (LUKS2)</label> "
+                f"пароль (>= {MIN_PASSPHRASE}): <input type='password' name='pass1' autocomplete='new-password'> "
+                "ещё раз: <input type='password' name='pass2' autocomplete='new-password'>"
+                if data_disks else "<small>Дисков для данных не найдено.</small>"
+            )
+            + "</fieldset>"
         )
         body = (
             f"<h1>ARK: настройка узла {html.escape(socket.gethostname())}</h1>"
             f"<p><code>{html.escape(summary)}</code></p>"
             "<form method='post' action='/provision'>"
-            "<h2>Кластер</h2>"
+            "<fieldset><legend>Кластер</legend>"
             "<label><input type='radio' name='cluster' value='new' checked> Создать новый</label><br>"
-            "<label><input type='radio' name='cluster' value='join'> Присоединиться, код: "
-            "<input name='join_code' maxlength='64'></label>"
-            "<h2>Роли узла</h2><table>" + "".join(rows) + "</table>"
+            "<label><input type='radio' name='cluster' value='join'> Присоединиться, код (ARK1...): "
+            "<input name='join_code' size='40'></label><br>"
+            "&nbsp;&nbsp;<label><input type='radio' name='join_as' value='agent' checked> рабочий узел</label> "
+            "<label><input type='radio' name='join_as' value='server'> управляющий узел (control-plane)</label>"
+            "</fieldset>"
+            + data_html
+            + "<h2>Роли узла</h2><table>" + "".join(rows) + "</table>"
             "<p><button>Применить</button></p></form>"
         )
         self.send(200, page(body))
 
+    def render_status(self):
+        prov = C.load_provision() or {}
+        parts = [
+            f"<h1>ARK: узел {html.escape(socket.gethostname())}</h1>",
+            f"<p>Кластер: <b>{html.escape(str(prov.get('cluster')))}</b>, роли: "
+            f"<b>{html.escape(', '.join(prov.get('roles') or []) or 'нет')}</b></p>",
+            "<p>Диск данных: "
+            + ("смонтирован" if C.is_mountpoint(C.STATE_DIR) else "<b class='warn'>не смонтирован (состояние в RAM)</b>")
+            + "</p>",
+        ]
+        if prov.get("cluster") == "new" and (C.STATE_DIR / "k3s-cluster-token").exists():
+            code = run_text(["/usr/local/bin/ark-k3s", "join-code"])
+            parts.append("<h2>Код присоединения других узлов</h2><pre>" + html.escape(code) + "</pre>")
+        nodes = run_text(["k3s", "kubectl", "get", "nodes", "-o", "wide"])
+        parts.append("<h2>Узлы кластера</h2><pre>" + html.escape(nodes) + "</pre>")
+        self.send(200, page("".join(parts)))
+
+    # --------------------------------------------------------------- POST
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         ip = self.client_address[0]
@@ -168,31 +226,73 @@ class Handler(BaseHTTPRequestHandler):
         FAILS[ip] = (count + 1, start)
         self.send(401, page("<p>Неверный код.</p><p><a href='/login'>Ещё раз</a></p>"))
 
+    def bad(self, message):
+        self.send(400, page(f"<p class='blocked'>{html.escape(message)}</p><p><a href='/'>Назад</a></p>"))
+
     def provision(self):
+        if is_provisioned():
+            return self.bad("Узел уже настроен.")
         form = self.read_form()
-        hw = load_json(RUN_DIR / "hw.json", {})
+
+        def one(key, default=""):
+            return form.get(key, [default])[0].strip()
+
+        hw = C.load_json(RUN_DIR / "hw.json", {})
         catalog = ark_roles.load_catalog()
         verdict = ark_roles.evaluate_all(catalog, hw, available_packs())
         roles = [r for r in form.get("role", []) if r in verdict and verdict[r]["status"] != "blocked"]
-        cluster = form.get("cluster", ["new"])[0]
-        join_code = form.get("join_code", [""])[0].strip()
-        if cluster not in ("new", "join") or (cluster == "join" and not join_code):
-            return self.send(400, page("<p>Для присоединения нужен код кластера.</p>"))
+
+        cluster = one("cluster", "new")
+        join_code = one("join_code")
+        if cluster not in ("new", "join"):
+            return self.bad("Неверный выбор кластера.")
+        if cluster == "join":
+            try:
+                C.decode_join_code(join_code)
+            except ValueError as exc:
+                return self.bad(f"Код присоединения: {exc}")
+
+        data = {"mode": one("data_mode", "none")}
+        disks = {d["name"]: d for d in hw.get("disks", []) if not d["boot_media"]}
+        if data["mode"] not in ("none", "existing", "format"):
+            return self.bad("Неверный выбор диска данных.")
+        passphrase = None
+        if data["mode"] == "existing" and not any(d["has_ark_data"] for d in disks.values()):
+            return self.bad("Том ARK-DATA не найден.")
+        if data["mode"] == "format":
+            name = one("data_device")
+            if name not in disks:
+                return self.bad("Выбран неизвестный диск.")
+            if one("format_confirm") != name:
+                return self.bad(f"Для форматирования введи точное имя диска: {name}")
+            data.update(device=f"/dev/{name}", encrypt=bool(one("encrypt")))
+            if data["encrypt"]:
+                passphrase = form.get("pass1", [""])[0]
+                if passphrase != form.get("pass2", [""])[0]:
+                    return self.bad("Пароли не совпадают.")
+                if len(passphrase) < MIN_PASSPHRASE:
+                    return self.bad(f"Пароль короче {MIN_PASSPHRASE} символов.")
+
         result = {
             "hostname": socket.gethostname(),
             "cluster": cluster,
             "join_code": join_code if cluster == "join" else None,
+            "join_as": "server" if one("join_as") == "server" else "agent",
             "roles": roles,
-            "labels": load_json(RUN_DIR / "labels.json", {}),
+            "data": data,
+            "net": {"mode": "auto"},
+            "labels": C.load_json(RUN_DIR / "labels.json", {}),
             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_DIR / "provision.json.tmp"
-        tmp.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
-        os.replace(tmp, STATE_DIR / "provision.json")
+        if passphrase:
+            C.PASSFILE.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(C.PASSFILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(passphrase)
+        C.write_json_atomic(C.STAGING, result)  # triggers ark-apply.path
         self.send(200, page(
             "<h1>Принято</h1><p>Роли: " + html.escape(", ".join(roles) or "нет")
-            + "</p><p>Узел применяет настройки.</p>"))
+            + "</p><p>Узел применяет настройки. Через минуту обнови страницу: появится статус.</p>"))
 
 
 class DualStackServer(ThreadingHTTPServer):
@@ -213,17 +313,16 @@ def make_server():
 def banner():
     host = socket.gethostname()
     line = "=" * 56
-    print(f"\n{line}\n  ARK: узел не настроен\n  Открой в браузере: http://{host}.local/\n"
+    state = "узел настроен, это страница статуса" if is_provisioned() else "узел не настроен"
+    print(f"\n{line}\n  ARK: {state}\n  Открой в браузере: http://{host}.local/\n"
           f"  Код входа: {TOKEN}\n{line}\n", flush=True)
 
 
 def main():
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    (RUN_DIR / "wizard.token").write_text(TOKEN + "\n")
-    os.chmod(RUN_DIR / "wizard.token", 0o600)
-    if (STATE_DIR / "provision.json").exists():
-        print("ark-wizard: узел уже настроен, мастер не нужен", flush=True)
-        return 0
+    tok = RUN_DIR / "wizard.token"
+    tok.write_text(TOKEN + "\n")
+    os.chmod(tok, 0o600)
     banner()
     make_server().serve_forever()
     return 0

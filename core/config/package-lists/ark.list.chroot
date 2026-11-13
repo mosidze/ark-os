@@ -50,9 +50,12 @@ chrony
 gpsd
 tcpdump
 
-# Runtime for wizard and detection
+# Runtime for wizard, detection, ark-net/k3s/data
 python3
 whiptail
+util-linux
+kmod
+psmisc
 
 # Dev/firmware basics available on every node (heavier tooling comes as roles)
 python3-serial
