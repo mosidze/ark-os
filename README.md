@@ -27,6 +27,15 @@ SKIP_DISK=1 ./core/build.sh   # только ISO, без loop-устройств
 tests/qemu-smoke.sh out/ark-core.iso bios   # или uefi
 ```
 
+### Сборка в CI (рекомендуется, в том числе если у тебя Windows)
+
+`.github/workflows/build.yml`: тесты и shellcheck, затем сборка ISO в привилегированном контейнере Debian 13, сборка диска 32 ГБ на runner, сжатие (`.img.xz`), контрольные суммы, QEMU smoke (BIOS и UEFI, пока `continue-on-error`). Артефакт `ark-core` (ISO, `ark-core.img.xz`, `SHA256SUMS`) скачивается со страницы запуска во вкладке Actions. По тегу `v*` создаётся релиз. Для GitLab есть эквивалент в `.gitlab-ci.yml` (нужны runner с privileged и KVM).
+
+### Запись на флешку и проверка из Windows
+
+- Флешка: balenaEtcher или Rufus (режим DD) принимают `ark-core.img.xz` напрямую, распаковывать не нужно. Образ 32 ГБ, флешка должна быть не меньше.
+- Проверка без железа: `ark-core.iso` в VirtualBox (включить EFI для UEFI-режима) или QEMU для Windows. Мастер открывается по адресу, который выведен на экране узла.
+
 `tools/fetch-vendor.sh` скачивает k3s и airgap-образы, проверяет контрольные суммы и фиксирует версию в `tools/vendor.lock`.
 
 ## Структура

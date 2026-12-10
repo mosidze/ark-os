@@ -1,0 +1,116 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: shellcheck
+        run: |
+          shellcheck tools/*.sh core/build.sh tests/*.sh core/config/hooks/normal/*.chroot \
+            core/config/includes.chroot/usr/local/lib/ark/ark-hostname core/auto/*
+      - name: Python syntax
+        run: |
+          for f in core/config/includes.chroot/usr/local/bin/* \
+                   core/config/includes.chroot/usr/local/lib/ark/*.py \
+                   core/config/includes.chroot/usr/local/lib/ark/ark-detect; do
+            python3 -I -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')" "$f"
+          done
+      - name: Unit and wizard tests
+        run: python3 -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build ISO (live-build in a privileged Debian 13 container)
+        run: |
+          docker run --rm --privileged -v "$PWD":/work -w /work -e SKIP_DISK=1 debian:trixie bash -euxc '
+            apt-get update -qq
+            apt-get install -y -qq live-build debootstrap squashfs-tools xorriso mtools \
+                grub-pc-bin grub-efi-amd64-bin grub-common curl ca-certificates
+            ./core/build.sh
+          '
+          sudo chown -R "$USER": core out
+
+      - name: Assemble the 32 GB disk image (on the runner, udev gives partition nodes)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gdisk dosfstools e2fsprogs grub-pc-bin grub-efi-amd64-bin grub-common
+          sudo tools/mkdisk.sh core/binary/live out/ark-core.img 32
+          sudo chown "$USER": out/ark-core.img
+
+      - name: Compress and checksum
+        run: |
+          cd out
+          xz -T0 -6 ark-core.img        # .img.xz opens directly in balenaEtcher and Rufus
+          rm -f SHA256SUMS
+          sha256sum ark-core.iso ark-core.img.xz > SHA256SUMS
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ark-core
+          path: |
+            out/ark-core.iso
+            out/ark-core.img.xz
+            out/SHA256SUMS
+            core/build.log
+          retention-days: 14
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true   # until the first green build proves the image boots
+    strategy:
+      matrix:
+        mode: [bios, uefi]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ark-core
+          path: out
+      - name: Install QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 ovmf curl
+      - name: Boot test
+        run: |
+          [ -w /dev/kvm ] || { echo "no KVM, using slow emulation"; export KVM=0; }
+          TIMEOUT=900 tests/qemu-smoke.sh out/ark-core.iso ${{ matrix.mode }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ark-core
+          path: out
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/ark-core.iso
+            out/ark-core.img.xz
+            out/SHA256SUMS
